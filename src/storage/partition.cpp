@@ -1,6 +1,7 @@
 #include "storage/partition.hpp"
 
 #include <algorithm>
+#include <filesystem>
 #include <chrono>
 #include <cstdio>
 #include <iomanip>
@@ -35,10 +36,12 @@ void MakeDirRecursive(const std::string& path) {
 
 PartitionLog::PartitionLog(TopicName topic, PartitionId partition,
                            std::string base_dir,
-                           std::size_t segment_max_bytes)
+                           std::size_t segment_max_bytes,
+                           FsyncPolicy fsync_policy)
     : topic_(std::move(topic)),
       partition_(partition),
-      segment_max_bytes_(segment_max_bytes) {
+      segment_max_bytes_(segment_max_bytes),
+      fsync_policy_(fsync_policy) {
     // Build directory: data/{topic}-{partition}/
     dir_path_ = base_dir + "/" + topic_ + "-" + std::to_string(partition_);
     EnsureDir();
@@ -47,7 +50,7 @@ PartitionLog::PartitionLog(TopicName topic, PartitionId partition,
     if (segments_.empty()) {
         // Create the first segment
         segments_.push_back(
-            std::make_unique<Segment>(SegmentFilePath(0), 0));
+            std::make_unique<Segment>(SegmentFilePath(0), 0, fsync_policy_));
         MQ_LOG_INFO("Created initial segment for %s-%d",
                     topic_.c_str(), partition_);
     }
@@ -66,23 +69,47 @@ std::string PartitionLog::SegmentFilePath(Offset base_offset) const {
 }
 
 void PartitionLog::LoadExistingSegments() {
-    // Scan directory for .log files and load them
-    // Simple approach: try offsets we know about
-    // For a robust implementation, we'd list directory contents.
-    // For now, we just start fresh if no files exist.
-    // A production system would scan the directory.
+    // Every segment is named by its base offset: 20 digits + ".log".
+    // Load all of them in offset order; segment 0 may already be gone
+    // because of retention.
+    namespace fs = std::filesystem;
+    std::vector<Offset> bases;
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(dir_path_, ec)) {
+        if (!entry.is_regular_file()) continue;
+        const std::string name = entry.path().filename().string();
+        if (name.size() != 24 || name.substr(20) != ".log") continue;
+        const std::string digits = name.substr(0, 20);
+        if (!std::all_of(digits.begin(), digits.end(),
+                         [](char c) { return c >= '0' && c <= '9'; })) {
+            continue;
+        }
+        bases.push_back(static_cast<Offset>(std::stoll(digits)));
+    }
+    if (ec) {
+        MQ_LOG_ERROR("Cannot list %s: %s", dir_path_.c_str(),
+                     ec.message().c_str());
+        return;
+    }
+    std::sort(bases.begin(), bases.end());
 
-    // Try to open the initial segment
-    std::string initial = SegmentFilePath(0);
-    std::ifstream test(initial, std::ios::binary);
-    if (test.good() && test.peek() != std::ifstream::traits_type::eof()) {
-        test.close();
-        auto seg = std::make_unique<Segment>(initial, 0);
-        Offset next = seg->NextOffset();
+    for (Offset base : bases) {
+        auto seg = std::make_unique<Segment>(SegmentFilePath(base), base,
+                                             fsync_policy_);
+        if (!segments_.empty() &&
+            segments_.back()->NextOffset() != seg->BaseOffset()) {
+            MQ_LOG_WARN("Offset gap in %s-%d: segment ends at %lld, next starts at %lld",
+                        topic_.c_str(), partition_,
+                        static_cast<long long>(segments_.back()->NextOffset()),
+                        static_cast<long long>(seg->BaseOffset()));
+        }
         segments_.push_back(std::move(seg));
-        MQ_LOG_INFO("Loaded existing segment for %s-%d, next_offset=%lld",
-                    topic_.c_str(), partition_,
-                    static_cast<long long>(next));
+    }
+
+    if (!segments_.empty()) {
+        MQ_LOG_INFO("Loaded %zu segment(s) for %s-%d, next_offset=%lld",
+                    segments_.size(), topic_.c_str(), partition_,
+                    static_cast<long long>(segments_.back()->NextOffset()));
     }
 }
 
@@ -110,7 +137,8 @@ void PartitionLog::RollSegment() {
                 static_cast<long long>(new_base));
 
     segments_.push_back(
-        std::make_unique<Segment>(SegmentFilePath(new_base), new_base));
+        std::make_unique<Segment>(SegmentFilePath(new_base), new_base,
+                                  fsync_policy_));
 }
 
 std::vector<Message> PartitionLog::Fetch(Offset start,

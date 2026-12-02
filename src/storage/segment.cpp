@@ -1,35 +1,98 @@
 #include "storage/segment.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
+#include <cstring>
+#include <filesystem>
 #include <stdexcept>
+#include <system_error>
 
 #include "common/logger.hpp"
 #include "message/serialization.hpp"
 
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 namespace mq {
 
-Segment::Segment(std::string filepath, Offset base_offset)
+namespace {
+
+int OpenSyncFd(const std::string& path) {
+#ifdef _WIN32
+    // _commit() maps to FlushFileBuffers, which needs write access.
+    return ::_open(path.c_str(), _O_RDWR | _O_BINARY);
+#else
+    return ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+#endif
+}
+
+int FsyncFd(int fd) {
+#ifdef _WIN32
+    return ::_commit(fd);
+#else
+    return ::fsync(fd);
+#endif
+}
+
+void CloseFd(int fd) {
+#ifdef _WIN32
+    ::_close(fd);
+#else
+    ::close(fd);
+#endif
+}
+
+/// On POSIX, a newly created file is only durable once its directory entry
+/// is synced too. NTFS journals metadata, so there is nothing to do on Windows.
+void SyncParentDir(const std::string& path) {
+#ifndef _WIN32
+    auto dir = std::filesystem::path(path).parent_path();
+    if (dir.empty()) dir = ".";
+    int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd >= 0) {
+        if (::fsync(fd) != 0) {
+            MQ_LOG_WARN("fsync of directory %s failed: %s", dir.c_str(),
+                        std::strerror(errno));
+        }
+        ::close(fd);
+    }
+#else
+    (void)path;
+#endif
+}
+
+}  // namespace
+
+Segment::Segment(std::string filepath, Offset base_offset,
+                 FsyncPolicy fsync_policy)
     : filepath_(std::move(filepath)),
       base_offset_(base_offset),
-      next_offset_(base_offset) {
-    // If file already exists, rebuild the index from it
-    {
-        std::ifstream test(filepath_, std::ios::binary);
-        if (test.good() && test.peek() != std::ifstream::traits_type::eof()) {
-            test.close();
-            RebuildIndex();
-            return;
-        }
+      next_offset_(base_offset),
+      fsync_policy_(fsync_policy) {
+    std::error_code ec;
+    if (std::filesystem::exists(filepath_, ec) &&
+        std::filesystem::file_size(filepath_, ec) > 0) {
+        // Existing data: rebuild the index only. The file is opened for
+        // writing lazily on the first Append, so sealed segments are never
+        // modified (and never truncated) by recovery.
+        RebuildIndex();
+        return;
     }
-    // Create new file
     OpenForAppend();
 }
 
 Segment::~Segment() {
     if (file_.is_open()) {
+        file_.flush();
         file_.close();
     }
+    CloseSyncHandle();
 }
 
 Segment::Segment(Segment&& other) noexcept
@@ -40,13 +103,19 @@ Segment::Segment(Segment&& other) noexcept
       last_timestamp_(other.last_timestamp_),
       index_(std::move(other.index_)),
       file_(std::move(other.file_)),
-      writable_(other.writable_) {
+      writable_(other.writable_),
+      fsync_policy_(other.fsync_policy_),
+      sync_fd_(other.sync_fd_),
+      sync_count_(other.sync_count_),
+      io_failed_(other.io_failed_) {
     other.writable_ = false;
+    other.sync_fd_ = -1;
 }
 
 Segment& Segment::operator=(Segment&& other) noexcept {
     if (this != &other) {
         if (file_.is_open()) file_.close();
+        CloseSyncHandle();
         filepath_ = std::move(other.filepath_);
         base_offset_ = other.base_offset_;
         next_offset_ = other.next_offset_;
@@ -55,27 +124,59 @@ Segment& Segment::operator=(Segment&& other) noexcept {
         index_ = std::move(other.index_);
         file_ = std::move(other.file_);
         writable_ = other.writable_;
+        fsync_policy_ = other.fsync_policy_;
+        sync_fd_ = other.sync_fd_;
+        sync_count_ = other.sync_count_;
+        io_failed_ = other.io_failed_;
         other.writable_ = false;
+        other.sync_fd_ = -1;
     }
     return *this;
 }
 
 void Segment::OpenForAppend() {
-    // Open for both reading and appending
+    if (io_failed_) return;
+
+    std::error_code ec;
+    const bool existed = std::filesystem::exists(filepath_, ec);
+
+    if (existed) {
+        // Cut off a torn tail left by a crash before appending anything.
+        auto on_disk = std::filesystem::file_size(filepath_, ec);
+        if (!ec && on_disk > file_size_) {
+            MQ_LOG_WARN("Truncating torn tail of %s: %llu -> %zu bytes",
+                        filepath_.c_str(),
+                        static_cast<unsigned long long>(on_disk), file_size_);
+            std::filesystem::resize_file(filepath_, file_size_, ec);
+            if (ec) {
+                MQ_LOG_ERROR("Failed to truncate %s: %s", filepath_.c_str(),
+                             ec.message().c_str());
+                io_failed_ = true;
+                return;
+            }
+        }
+    } else {
+        std::ofstream create(filepath_, std::ios::out | std::ios::binary);
+    }
+
     file_.open(filepath_,
                std::ios::in | std::ios::out | std::ios::binary | std::ios::app);
-    if (!file_.is_open()) {
-        // File doesn't exist yet, create it
-        file_.open(filepath_,
-                   std::ios::out | std::ios::binary);
-        file_.close();
-        file_.open(filepath_,
-                   std::ios::in | std::ios::out | std::ios::binary | std::ios::app);
-    }
     if (!file_.is_open()) {
         MQ_LOG_ERROR("Failed to open segment file: %s", filepath_.c_str());
         return;
     }
+
+    if (fsync_policy_ != FsyncPolicy::Never) {
+        sync_fd_ = OpenSyncFd(filepath_);
+        if (sync_fd_ < 0) {
+            MQ_LOG_ERROR("Failed to open sync handle for %s: %s",
+                         filepath_.c_str(), std::strerror(errno));
+            file_.close();
+            return;
+        }
+        if (!existed) SyncParentDir(filepath_);
+    }
+
     writable_ = true;
     MQ_LOG_DEBUG("Opened segment %s (base_offset=%lld)", filepath_.c_str(),
                  static_cast<long long>(base_offset_));
@@ -89,8 +190,9 @@ void Segment::RebuildIndex() {
     index_.clear();
     std::size_t pos = 0;
 
+    // Stop at the first record that is truncated or fails its CRC: everything
+    // from there on is treated as a torn tail.
     while (true) {
-        // Read total_size (first 4 bytes of record)
         uint8_t size_buf[4];
         in.read(reinterpret_cast<char*>(size_buf), 4);
         if (in.gcount() < 4) break;
@@ -98,10 +200,7 @@ void Segment::RebuildIndex() {
         uint32_t total_size = PeekRecordSize(size_buf, 4);
         if (total_size == 0) break;
 
-        // total record on disk = 4 (total_size field) + total_size
         std::size_t record_bytes = 4 + total_size;
-
-        // Read the full record to get the offset
         std::vector<uint8_t> record(record_bytes);
         std::memcpy(record.data(), size_buf, 4);
         in.read(reinterpret_cast<char*>(record.data() + 4),
@@ -109,34 +208,47 @@ void Segment::RebuildIndex() {
         if (static_cast<std::size_t>(in.gcount()) < total_size) break;
 
         Message msg;
-        if (Deserialize(record.data(), record.size(), msg)) {
-            index_[msg.offset] = pos;
-            next_offset_ = msg.offset + 1;
-            last_timestamp_ = msg.timestamp_ms;
+        if (!Deserialize(record.data(), record.size(), msg)) {
+            MQ_LOG_WARN("Corrupt record at byte %zu in %s; ignoring the rest",
+                        pos, filepath_.c_str());
+            break;
         }
-
+        index_[msg.offset] = pos;
+        next_offset_ = msg.offset + 1;
+        last_timestamp_ = msg.timestamp_ms;
         pos += record_bytes;
     }
 
-    in.close();
     file_size_ = pos;
-
     MQ_LOG_INFO("Rebuilt index: %zu records, next_offset=%lld",
                 index_.size(), static_cast<long long>(next_offset_));
+}
 
-    OpenForAppend();
+bool Segment::SyncToDisk() {
+    if (sync_fd_ < 0) return false;
+    if (FsyncFd(sync_fd_) != 0) {
+        // After a failed fsync the kernel may have dropped the dirty pages;
+        // retrying can falsely succeed. Stop accepting writes instead.
+        MQ_LOG_ERROR("fsync failed on %s: %s", filepath_.c_str(),
+                     std::strerror(errno));
+        io_failed_ = true;
+        writable_ = false;
+        return false;
+    }
+    ++sync_count_;
+    return true;
 }
 
 Offset Segment::Append(const Message& msg) {
     if (!writable_ || !file_.is_open()) {
         OpenForAppend();
         if (!writable_) {
-            MQ_LOG_ERROR("Cannot append: segment not writable");
+            MQ_LOG_ERROR("Cannot append: segment %s not writable",
+                         filepath_.c_str());
             return -1;
         }
     }
 
-    // Build the record with assigned offset and timestamp
     Message stored = msg;
     stored.offset = next_offset_;
     if (stored.timestamp_ms == 0) {
@@ -148,14 +260,22 @@ Offset Segment::Append(const Message& msg) {
 
     std::vector<uint8_t> record = Serialize(stored);
 
-    // Record position in index before writing
-    index_[next_offset_] = file_size_;
-
-    // Write to file
     file_.write(reinterpret_cast<const char*>(record.data()),
                 static_cast<std::streamsize>(record.size()));
     file_.flush();
+    if (!file_.good()) {
+        MQ_LOG_ERROR("Write failed on %s", filepath_.c_str());
+        io_failed_ = true;
+        writable_ = false;
+        return -1;
+    }
 
+    if (fsync_policy_ == FsyncPolicy::EveryAppend && !SyncToDisk()) {
+        return -1;
+    }
+
+    // Only index the record once it is fully written (and synced if required).
+    index_[next_offset_] = file_size_;
     file_size_ += record.size();
     last_timestamp_ = stored.timestamp_ms;
 
@@ -167,11 +287,9 @@ std::vector<Message> Segment::ReadFrom(Offset start,
     std::vector<Message> out;
     if (index_.empty()) return out;
 
-    // Find the starting position
     auto it = index_.lower_bound(start);
     if (it == index_.end()) return out;
 
-    // Open a separate read stream
     std::ifstream in(filepath_, std::ios::binary);
     if (!in.is_open()) {
         MQ_LOG_ERROR("Cannot open segment for reading: %s", filepath_.c_str());
@@ -181,7 +299,6 @@ std::vector<Message> Segment::ReadFrom(Offset start,
     for (; it != index_.end() && out.size() < max_records; ++it) {
         in.seekg(static_cast<std::streamoff>(it->second));
 
-        // Read total_size
         uint8_t size_buf[4];
         in.read(reinterpret_cast<char*>(size_buf), 4);
         if (in.gcount() < 4) break;
@@ -208,18 +325,32 @@ std::vector<Message> Segment::ReadFrom(Offset start,
     return out;
 }
 
-void Segment::Flush() {
-    if (file_.is_open()) {
-        file_.flush();
+bool Segment::Flush() {
+    if (!file_.is_open()) return !io_failed_;
+    file_.flush();
+    if (!file_.good()) {
+        io_failed_ = true;
+        writable_ = false;
+        return false;
     }
+    if (fsync_policy_ == FsyncPolicy::Never) return true;
+    return SyncToDisk();
 }
 
 void Segment::Close() {
     if (file_.is_open()) {
-        file_.flush();
+        Flush();
         file_.close();
     }
+    CloseSyncHandle();
     writable_ = false;
+}
+
+void Segment::CloseSyncHandle() {
+    if (sync_fd_ >= 0) {
+        CloseFd(sync_fd_);
+        sync_fd_ = -1;
+    }
 }
 
 void Segment::Remove() {

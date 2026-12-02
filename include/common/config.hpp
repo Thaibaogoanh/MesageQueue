@@ -15,6 +15,8 @@ struct BrokerConfig {
     int32_t port = 9092;
     std::string data_dir = "data";
     std::size_t segment_max_bytes = 64 * 1024 * 1024;
+    // Mặc định bền nhất: một node, chưa có replication, nên ACK phải nghĩa là đã nằm trên đĩa.
+    FsyncPolicy fsync_policy = FsyncPolicy::EveryAppend;
 };
 
 struct ProducerConfig {

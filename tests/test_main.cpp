@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -320,6 +321,148 @@ TEST(partition_retention) {
 // ================================================================
 // main
 // ================================================================
+// ================================================================
+// Durability & recovery regression tests
+// Mỗi test mô phỏng một lần broker khởi động lại sau sự cố.
+// ================================================================
+
+// Bug 1: crash giữa lúc ghi để lại nửa record cuối file. Khi mở lại, phải cắt
+// phần rác đó; nếu không, record mới bị ghi nối sau rác và mất ở lần restart sau.
+TEST(segment_recovers_from_torn_tail) {
+    const std::string dir = "test_data_torn";
+    CleanTestDir(dir);
+    fs::create_directories(dir);
+    const std::string path = dir + "/00000000000000000000.log";
+
+    {
+        mq::Segment seg(path, 0);
+        for (int i = 0; i < 3; ++i) {
+            ASSERT_EQ(seg.Append(MakeMsg("k" + std::to_string(i), "v")), i);
+        }
+        seg.Close();
+    }
+    {
+        // Mô phỏng torn write: chỉ nửa đầu của một record kịp xuống đĩa.
+        auto rec = mq::Serialize(MakeMsg("torn", "this-record-is-cut-in-half"));
+        std::ofstream out(path, std::ios::binary | std::ios::app);
+        out.write(reinterpret_cast<const char*>(rec.data()),
+                  static_cast<std::streamsize>(rec.size() / 2));
+    }
+    {
+        mq::Segment seg(path, 0);
+        ASSERT_EQ(seg.NextOffset(), 3);
+        ASSERT_EQ(seg.Append(MakeMsg("after-crash", "v")), 3);
+        auto msgs = seg.ReadFrom(0, 100);
+        ASSERT_EQ(msgs.size(), static_cast<std::size_t>(4));
+        seg.Close();
+    }
+    {
+        mq::Segment seg(path, 0);  // khởi động lại lần nữa
+        auto msgs = seg.ReadFrom(0, 100);
+        ASSERT_EQ(msgs.size(), static_cast<std::size_t>(4));
+        ASSERT_EQ(msgs.back().offset, 3);
+        ASSERT_EQ(std::string(msgs.back().key.begin(), msgs.back().key.end()),
+                  std::string("after-crash"));
+    }
+
+    CleanTestDir(dir);
+}
+
+// Bug 2: khi khởi động lại, mọi segment phải được nạp, không chỉ segment 0.
+// Nếu không, message ở các segment sau không đọc được và offset bị cấp trùng.
+TEST(partition_restart_loads_all_segments) {
+    const std::string dir = "test_data_restart";
+    CleanTestDir(dir);
+
+    {
+        mq::PartitionLog part("restart-topic", 0, dir, 256);
+        for (int i = 0; i < 50; ++i) {
+            ASSERT_EQ(part.Append(MakeMsg("k", "v" + std::to_string(i))), i);
+        }
+        ASSERT_TRUE(part.SegmentCount() > 2);
+    }
+    {
+        mq::PartitionLog part("restart-topic", 0, dir, 256);
+        auto all = part.Fetch(0, 1000);
+        ASSERT_EQ(all.size(), static_cast<std::size_t>(50));
+        for (std::size_t i = 0; i < all.size(); ++i) {
+            ASSERT_EQ(all[i].offset, static_cast<mq::Offset>(i));
+        }
+        ASSERT_EQ(part.Append(MakeMsg("k", "after-restart")), 50);
+    }
+
+    CleanTestDir(dir);
+}
+
+// Bug 3: retention đã xóa segment 0 thì khởi động lại vẫn phải tiếp tục offset,
+// không được quay về 0 (consumer sẽ đọc nhầm dữ liệu mới thành dữ liệu cũ).
+TEST(partition_restart_after_retention_keeps_offsets) {
+    const std::string dir = "test_data_restart_retention";
+    CleanTestDir(dir);
+
+    {
+        mq::PartitionLog part("retention-restart", 0, dir, 256);
+        for (int i = 0; i < 50; ++i) {
+            auto m = MakeMsg("k", "v");
+            m.timestamp_ms = 1000LL;  // rất cũ → hết hạn
+            part.Append(m);
+        }
+        ASSERT_TRUE(part.CleanExpiredSegments(0) > 0);
+    }
+    {
+        mq::PartitionLog part("retention-restart", 0, dir, 256);
+        ASSERT_EQ(part.Append(MakeMsg("k", "after-restart")), 50);
+    }
+
+    CleanTestDir(dir);
+}
+
+// FsyncPolicy: kiểm tra số lần fsync thật sự được gọi, và in chi phí từng chế độ.
+TEST(segment_fsync_policy) {
+    const std::string dir = "test_data_fsync";
+    CleanTestDir(dir);
+    fs::create_directories(dir);
+
+    {
+        mq::Segment seg(dir + "/every.log", 0, mq::FsyncPolicy::EveryAppend);
+        for (int i = 0; i < 3; ++i) seg.Append(MakeMsg("k", "v"));
+        ASSERT_EQ(seg.SyncCount(), static_cast<std::size_t>(3));
+    }
+    {
+        mq::Segment seg(dir + "/onflush.log", 0, mq::FsyncPolicy::OnFlush);
+        for (int i = 0; i < 3; ++i) seg.Append(MakeMsg("k", "v"));
+        ASSERT_EQ(seg.SyncCount(), static_cast<std::size_t>(0));
+        ASSERT_TRUE(seg.Flush());
+        ASSERT_EQ(seg.SyncCount(), static_cast<std::size_t>(1));
+    }
+    {
+        mq::Segment seg(dir + "/never.log", 0, mq::FsyncPolicy::Never);
+        for (int i = 0; i < 3; ++i) seg.Append(MakeMsg("k", "v"));
+        ASSERT_TRUE(seg.Flush());
+        ASSERT_EQ(seg.SyncCount(), static_cast<std::size_t>(0));
+    }
+
+    // Đo nhanh (không phải benchmark chính thức): 200 lần append mỗi chế độ.
+    const struct { const char* name; mq::FsyncPolicy p; } modes[] = {
+        {"Never", mq::FsyncPolicy::Never},
+        {"OnFlush (1 fsync/batch)", mq::FsyncPolicy::OnFlush},
+        {"EveryAppend", mq::FsyncPolicy::EveryAppend},
+    };
+    for (const auto& mode : modes) {
+        mq::Segment seg(dir + "/bench-" + std::to_string(static_cast<int>(mode.p)) + ".log",
+                        0, mode.p);
+        auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 200; ++i) seg.Append(MakeMsg("k", "value-128-bytes-ish"));
+        seg.Flush();
+        auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                      std::chrono::steady_clock::now() - t0).count();
+        std::printf("    %-24s 200 appends: %8lld us (%.0f appends/s)\n", mode.name,
+                    static_cast<long long>(us), 200.0 * 1e6 / static_cast<double>(us + 1));
+    }
+
+    CleanTestDir(dir);
+}
+
 int main() {
     mq::Logger::Instance().SetLevel(mq::LogLevel::Warn);  // quiet during tests
     std::printf("\n========================================\n");

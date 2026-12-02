@@ -54,7 +54,8 @@ void Broker::CreateTopic(const TopicName& name, int num_partitions) {
     for (int i = 0; i < num_partitions; ++i) {
         std::string key = name + ":" + std::to_string(i);
         partitions_[key] = std::make_unique<PartitionLog>(
-            name, i, config_.data_dir, config_.segment_max_bytes);
+            name, i, config_.data_dir, config_.segment_max_bytes,
+            config_.fsync_policy);
     }
     MQ_LOG_INFO("Created topic '%s' with %d partitions", name.c_str(), num_partitions);
 }
@@ -66,7 +67,8 @@ PartitionLog* Broker::GetOrCreatePartition(const TopicName& topic,
     auto it = partitions_.find(key);
     if (it == partitions_.end()) {
         auto created = std::make_unique<PartitionLog>(
-            topic, partition, config_.data_dir, config_.segment_max_bytes);
+            topic, partition, config_.data_dir, config_.segment_max_bytes,
+            config_.fsync_policy);
         auto* ptr = created.get();
         partitions_[key] = std::move(created);
         // Track the topic

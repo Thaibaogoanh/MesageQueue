@@ -19,9 +19,15 @@ class PartitionLog {
     /// @param partition   Partition id
     /// @param base_dir    Base data directory (e.g., "data")
     /// @param segment_max_bytes  Max size per segment before rolling
+    /// @param fsync_policy       Durability policy passed to every segment
+    ///
+    /// On construction every `<base_offset>.log` file in the partition
+    /// directory is loaded in offset order, so a restart continues exactly
+    /// where the log ended, even after rolling or retention.
     PartitionLog(TopicName topic, PartitionId partition,
                  std::string base_dir = "data",
-                 std::size_t segment_max_bytes = 64 * 1024 * 1024);
+                 std::size_t segment_max_bytes = 64 * 1024 * 1024,
+                 FsyncPolicy fsync_policy = FsyncPolicy::EveryAppend);
 
     /// Append a message. Rolls segment if needed. Returns assigned offset.
     Offset Append(Message msg);
@@ -50,6 +56,7 @@ class PartitionLog {
     PartitionId partition_;
     std::string dir_path_;
     std::size_t segment_max_bytes_;
+    FsyncPolicy fsync_policy_;
     std::vector<std::unique_ptr<Segment>> segments_;
 };
 
