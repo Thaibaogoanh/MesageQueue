@@ -37,3 +37,6 @@ CMakeFiles/
 cmake_install.cmake
 Makefile
 compile_commands.json
+
+# Tài liệu khóa học tải về (bản quyền của nhà cung cấp) — không commit
+[0-9][0-9][0-9]-*.html
